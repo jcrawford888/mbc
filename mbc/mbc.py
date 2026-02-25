@@ -13,14 +13,21 @@ about cats and try each link until the message decodes.  Probably send the hint 
 email the ciphertext and 'text' the hint.
 """
 
-import requests
-import html2text
-import random
+import json
 import os
 import pickle
+import random
+import struct
 
-# Just a magic number to distinguish different formats
+import html2text
+import requests
+
+# Legacy magic number (pickle format)
 MAGIC = 0x1
+
+# New binary format constants
+MBC2_HEADER = b"MBC2"
+MBC2_VERSION = 1
 
 # Encryption methods
 # FAST - all characters lower cased
@@ -166,23 +173,74 @@ def decrypt(infilename=None, url=None):
         raise ValueError(f"Unable to open file: {infilename}")
 
     with open(infilename, "rb") as fh:
-        header = pickle.load(fh)
-        if not header or header != "mbc":
-            raise ValueError("Invalid mbc cipher file")
+        first4 = fh.read(4)
 
-        # We may use this later if we have different versions of the output format
-        magicnum = pickle.load(fh)
-
-        if magicnum != MAGIC:
-            raise ValueError("Bad Magic Number")
-
-        # Get the encryption method used to encrypt the file
-        method = pickle.load(fh)
-
-        # load the cipher text offsets
-        cipher_arr = pickle.load(fh)
+        if first4 == MBC2_HEADER:
+            method, cipher_arr = _read_v2_payload(fh)
+        else:
+            # Legacy pickle format starts with pickled string "mbc".
+            fh.seek(0)
+            method, cipher_arr = _read_legacy_payload(fh)
 
     return decrypts(cipher_arr, url, method)
+
+
+def _read_legacy_payload(fh):
+    header = pickle.load(fh)
+    if not header or header != "mbc":
+        raise ValueError("Invalid mbc cipher file")
+
+    # We may use this later if we have different versions of the output format
+    magicnum = pickle.load(fh)
+
+    if magicnum != MAGIC:
+        raise ValueError("Bad Magic Number")
+
+    # Get the encryption method used to encrypt the file
+    method = pickle.load(fh)
+
+    # load the cipher text offsets
+    cipher_arr = pickle.load(fh)
+
+    return method, cipher_arr
+
+
+def _read_v2_payload(fh):
+    version_raw = fh.read(1)
+    if len(version_raw) != 1:
+        raise ValueError("Invalid mbc v2 file (missing version)")
+
+    version = version_raw[0]
+    if version != MBC2_VERSION:
+        raise ValueError(f"Unsupported mbc v2 version: {version}")
+
+    header_len_raw = fh.read(2)
+    if len(header_len_raw) != 2:
+        raise ValueError("Invalid mbc v2 file (missing header length)")
+
+    header_len = struct.unpack(">H", header_len_raw)[0]
+    header_bytes = fh.read(header_len)
+    if len(header_bytes) != header_len:
+        raise ValueError("Invalid mbc v2 file (truncated header)")
+
+    header = json.loads(header_bytes.decode("utf-8"))
+
+    payload_len_raw = fh.read(4)
+    if len(payload_len_raw) != 4:
+        raise ValueError("Invalid mbc v2 file (missing payload length)")
+
+    payload_len = struct.unpack(">I", payload_len_raw)[0]
+    payload = fh.read(payload_len)
+    if len(payload) != payload_len:
+        raise ValueError("Invalid mbc v2 file (truncated payload)")
+
+    cipher_arr = _decode_varints(payload)
+
+    method = header.get("method")
+    if method not in (METHOD_FAST, METHOD_FLEX, METHOD_STRICT):
+        raise ValueError("Invalid mbc v2 file (bad method)")
+
+    return method, cipher_arr
 
 
 def _prepare_book(url_link, method=METHOD_FLEX):
@@ -205,10 +263,59 @@ def _prepare_book(url_link, method=METHOD_FLEX):
     return clean
 
 
+def _encode_varints(values):
+    out = bytearray()
+    for value in values:
+        if value < 0:
+            raise ValueError("Offsets must be non-negative")
+
+        v = value
+        while True:
+            byte = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(byte | 0x80)
+            else:
+                out.append(byte)
+                break
+    return bytes(out)
+
+
+def _decode_varints(payload):
+    values = []
+    i = 0
+    n = len(payload)
+
+    while i < n:
+        shift = 0
+        value = 0
+        while True:
+            if i >= n:
+                raise ValueError("Invalid varint payload")
+            byte = payload[i]
+            i += 1
+            value |= (byte & 0x7F) << shift
+            if (byte & 0x80) == 0:
+                break
+            shift += 7
+            if shift > 63:
+                raise ValueError("Invalid varint (too large)")
+        values.append(value)
+
+    return values
+
+
 def write(outfile, data, method=METHOD_FLEX):
     """
-    Routine to write out the encrypted data to a file
-    convert the ints to a binary format and put a small header in the front. e.g.) mbc
+    Routine to write out the encrypted data to a file.
+
+    v2 format layout:
+      - 4 bytes: b"MBC2"
+      - 1 byte: version
+      - 2 bytes: JSON header length (big-endian)
+      - N bytes: JSON header (currently includes method)
+      - 4 bytes: payload length (big-endian)
+      - N bytes: varint-encoded offsets
 
     :param outfile: the name of the file to write the encrypted contents into
     :param data: array of offsets to write (encrypted message)
@@ -219,18 +326,14 @@ def write(outfile, data, method=METHOD_FLEX):
     if os.path.isfile(outfile):
         raise ValueError(f"File {outfile} already exists. aborting.")
 
-    fh = open(outfile, "wb")
+    header = {"method": method}
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    payload = _encode_varints(data)
 
-    # write the header
-    pickle.dump("mbc", fh)
-
-    # write the magic number
-    pickle.dump(MAGIC, fh)
-
-    # write the algorithm id used to encrypt the data
-    pickle.dump(method, fh)
-
-    # write the data
-    pickle.dump(data, fh)
-
-    fh.close()
+    with open(outfile, "wb") as fh:
+        fh.write(MBC2_HEADER)
+        fh.write(bytes([MBC2_VERSION]))
+        fh.write(struct.pack(">H", len(header_bytes)))
+        fh.write(header_bytes)
+        fh.write(struct.pack(">I", len(payload)))
+        fh.write(payload)
