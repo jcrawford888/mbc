@@ -107,7 +107,7 @@ if arg_params.cmd == "encrypt":
         method = ALG_FAST
 
     if arg_params.flex:
-        method = ALG_FAST
+        method = ALG_FLEX
 
     if arg_params.strict:
         method = ALG_STRICT

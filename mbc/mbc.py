@@ -54,40 +54,13 @@ def encrypts(message=None, url=None, method=METHOD_FLEX):
         raise
 
     def _encode_char(ch, book, offsetmap):
-        attempts = 0
-        while True:
-            # find a random offset in the book then search forward to find the character
-            offset = random.randint(0, len(book) - 1)
+        # Collect all offsets for this character that are not yet used.
+        # Choosing from valid offsets directly avoids random retry failures.
+        candidates = [i for i, c in enumerate(book) if c == ch and i not in offsetmap]
+        if not candidates:
+            return -1
 
-            if ch != book[offset]:
-                # hunt forward for a character (loop to beginning if not found)
-                # abort if we looped and hit this index again
-                offsetorig = offset
-                looped = False
-
-                while True:
-                    offset = offset + 1
-
-                    if offset >= len(book):
-                        looped = True
-                        offset = 0
-
-                    if looped and offset >= offsetorig:
-                        # looped once and couldn't find a character in the book to encode the message character, abort
-                        return -1
-
-                    if ch == book[offset]:
-                        # found the character we need
-                        break
-
-            # make sure we don't use the same offset more than once in the encoded message
-            if offset not in offsetmap:
-                return offset
-
-            attempts += 1
-            if attempts >= 3:
-                # prevent infinite loop if char only appears once in the book
-                return -1
+        return random.choice(candidates)
 
     offsetmap = {}
     offsets = []
@@ -215,7 +188,8 @@ def decrypt(infilename=None, url=None):
 def _prepare_book(url_link, method=METHOD_FLEX):
     # try to get the data from the url
 
-    raw = requests.get(url_link)
+    raw = requests.get(url_link, timeout=15)
+    raw.raise_for_status()
 
     handler = html2text.HTML2Text()
     handler.ignore_images = True
