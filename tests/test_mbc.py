@@ -1,6 +1,9 @@
-import pytest
-import mbc
 import os
+import pickle
+
+import mbc
+import pytest
+from mbc.mbc import MAGIC
 
 url = "http://www.unmuseum.org/bealepap.htm"
 
@@ -159,3 +162,21 @@ def test_decrypt_missing_filename():
 def test_decrypt_missing_url():
     with pytest.raises(ValueError):
         mbc.decrypt("filename.txt", "")
+
+
+def test_decrypt_legacy_pickle_format():
+    # Ensure backwards compatibility with pre-v2 pickle files.
+    outfilename = "mbctest_legacy.mbc"
+    cipher_arr = [0, 1, 2, 3]
+
+    with open(outfilename, "wb") as fh:
+        pickle.dump("mbc", fh)
+        pickle.dump(MAGIC, fh)
+        pickle.dump(METHOD_FLEX, fh)
+        pickle.dump(cipher_arr, fh)
+
+    try:
+        msg = mbc.decrypt(outfilename, url)
+        assert msg == "This"
+    finally:
+        os.unlink(outfilename)
